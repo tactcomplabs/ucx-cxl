@@ -60,8 +60,8 @@ static size_t uct_cxl_md_rma_size(const uct_cxl_md_t *md)
 }
 
 /* Whether [offset, offset + length) lies within this MD's own RMA region */
-static bool uct_cxl_md_is_own_rma_range(const uct_cxl_md_t *md, uint64_t offset,
-                                        uint64_t length)
+static bool UCS_F_MAYBE_UNUSED uct_cxl_md_is_own_rma_range(
+        const uct_cxl_md_t *md, uint64_t offset, uint64_t length)
 {
     return uct_cxl_md_is_rma_range(md, offset, length) &&
            ((offset / md->slot_size) == md->slot);

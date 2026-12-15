@@ -8,6 +8,7 @@
 #include <ucs/type/spinlock.h>
 #include <ucs/type/status.h>
 #include <ucs/sys/ptr_arith.h>
+#include <ucs/sys/math.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -20,7 +21,8 @@
 /*
  * The memdev is split into nslots equal slots, one per UCX process (MD) on the
  * owning guest. Both guests must use the same nslots and aperture size, which
- * is_reachable checks through the peer's control block. Within a slot:
+ * is_reachable checks through the peer's control block. The aperture size is
+ * that of the devices, unless configured. Within a slot:
  *
  *   [0, CTRL_SIZE)                 control block
  *   [FIFO_OFFSET, RMA_OFFSET)      MAX_SLOTS receive rings; ring r is written
@@ -28,9 +30,13 @@
  *   [RMA_OFFSET, slot_size)        RMA region, handed out by mem_alloc
  *
  * The in-slot layout is fixed at compile time; only the slot size depends on
- * the aperture size and nslots.
+ * the aperture size and nslots. Change UCT_CXL_MAGIC along with the layout.
  */
-#define UCT_CXL_MAX_SLOTS 8
+#define UCT_CXL_MAX_SLOTS 16
+
+/* Aperture size if the driver doesn't report the size of its devices. Such
+ * drivers only support a memdev of this size. */
+#define UCT_CXL_DEFAULT_APERTURE_SIZE (256 * UCS_MBYTE)
 
 #define UCT_CXL_CTRL_OFFSET 0 /* from the start of a slot */
 #define UCT_CXL_CTRL_SIZE   ucs_align_up(sizeof(uct_cxl_ctrl_t), UCT_CXL_ALIGN)
@@ -45,9 +51,12 @@
 #define UCT_CXL_RMA_OFFSET                                                     \
     (UCT_CXL_FIFO_OFFSET + UCT_CXL_MAX_SLOTS * UCT_CXL_FIFO_SIZE)
 
-/* Suggested to have a larger (more distinct) number and OR in version number
+/* Identifies the in-slot layout: change it whenever that changes (including
+ * UCT_CXL_MAX_SLOTS and the FIFO parameters), so that guests with different
+ * builds see each other as unreachable instead of misreading the rings.
+ * Suggested to have a larger (more distinct) number and OR in version number
  * for compatability checking, but too much for a PoC currently */
-#define UCT_CXL_MAGIC 1234ULL
+#define UCT_CXL_MAGIC 1235ULL
 
 /* Placeholder, subject to change */
 #define UCT_CXL_RMA_MAX_BCOPY 8192
@@ -103,7 +112,7 @@ typedef struct uct_cxl_md {
     void *local_base; /* mmap'd VA of the local CXL BAR */
     int aperture_fd;
     int local_fd; /* Holds the OFD lock on byte 'slot' of the local device */
-    size_t aperture_size; /* discovered/configured window size */
+    size_t aperture_size; /* bytes mapped of each device */
     unsigned nslots; /* number of slots each memdev is split into */
     unsigned slot; /* slot of the local memdev this MD owns */
     size_t slot_size; /* bytes per slot, a multiple of UCT_CXL_ALIGN */
@@ -122,7 +131,7 @@ typedef struct uct_cxl_md_config {
     char *accel_dev_path;
     /* used to mmap, reading local backing mem (peer's writes) */
     char *local_dev_path;
-    /* size of the HDM-decoded window exposed by accel_dev_path */
+    /* bytes to map of each device, or UCS_MEMUNITS_AUTO to detect it */
     size_t aperture_size;
     /* number of slots each memdev is split into */
     unsigned long nslots;

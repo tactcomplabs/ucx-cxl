@@ -33,7 +33,8 @@ class test_cxl_fifo : public ucs::test {
 protected:
     static const uint8_t AM_ID       = 5;
     static const uint8_t AM_ID_REPLY = 6;
-    static const size_t FILE_SIZE    = 1024 * 1024;
+    /* Sparse. Holds UCT_CXL_MAX_SLOTS slots with an RMA region each. */
+    static const size_t FILE_SIZE    = 8 * 1024 * 1024;
     static const uint64_t DEPTH      = UCT_CXL_FIFO_DEPTH;
     /* A stream position past 2^32 + DEPTH, so that the seq and ack of the
      * current slot have both 32-bit halves nonzero */
@@ -868,6 +869,84 @@ UCS_TEST_F(test_cxl_fifo, slot_forced) {
     }
 
     uct_md_close(md);
+}
+
+/* By default the MD uses the size of the smaller device */
+UCS_TEST_F(test_cxl_fifo, aperture_size_auto) {
+    const size_t local_size = FILE_SIZE / 2;
+    config_map config;
+    uct_md_h md;
+
+    config["CXL_APERTURE_SIZE"] = "auto";
+    ASSERT_UCS_OK(open_md(config, &md));
+    EXPECT_EQ(size_t(FILE_SIZE),
+              ucs_derived_of(md, uct_cxl_md_t)->aperture_size);
+    uct_md_close(md);
+
+    char path[] = "/tmp/uct_cxl_local_XXXXXX";
+    int fd      = mkstemp(path);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    EXPECT_EQ(0, ftruncate(fd, local_size)) << strerror(errno);
+
+    config["CXL_LOCAL_DEV"] = path;
+    ucs_status_t status     = open_md(config, &md);
+    EXPECT_UCS_OK(status);
+    if (status == UCS_OK) {
+        uct_cxl_md_t *cmd = ucs_derived_of(md, uct_cxl_md_t);
+        EXPECT_EQ(local_size, cmd->aperture_size);
+        EXPECT_EQ(local_size / cmd->nslots, cmd->slot_size);
+        uct_md_close(md);
+    }
+
+    close(fd);
+    unlink(path);
+
+    /* A missing device is not an error, the transport is just unavailable */
+    EXPECT_EQ(UCS_ERR_NO_DEVICE, open_md(config, &md));
+}
+
+/* The last two of the maximal number of slots can talk to each other */
+UCS_TEST_F(test_cxl_fifo, max_slots) {
+    config_map config;
+    uct_md_h md;
+
+    {
+        scoped_log_handler wrap_err(wrap_errors_logger);
+        config["CXL_SLOTS"] = ucs::to_string(UCT_CXL_MAX_SLOTS + 1);
+        EXPECT_EQ(UCS_ERR_INVALID_PARAM, open_md(config, &md));
+    }
+
+    config["CXL_SLOTS"] = ucs::to_string(UCT_CXL_MAX_SLOTS);
+    config["CXL_SLOT"]  = ucs::to_string(UCT_CXL_MAX_SLOTS - 2);
+    entity &receiver    = add_entity(config, false);
+    ASSERT_TRUE(receiver.md != NULL);
+    config["CXL_SLOT"] = ucs::to_string(UCT_CXL_MAX_SLOTS - 1);
+    entity &sender     = add_entity(config, false);
+    ASSERT_TRUE(sender.md != NULL);
+
+    receiver.iface = open_iface(receiver.md);
+    ASSERT_TRUE(receiver.iface != NULL);
+    ASSERT_UCS_OK(uct_iface_set_am_handler(receiver.iface, AM_ID, am_handler,
+                                           this, 0));
+    sender.iface = open_iface(sender.md);
+    ASSERT_TRUE(sender.iface != NULL);
+    sender.ep = create_ep(sender.iface, receiver.iface);
+    ASSERT_TRUE(sender.ep != NULL);
+
+    /* The second lap needs the receiver's acks */
+    for (uint64_t lap = 0; lap < 2; ++lap) {
+        for (uint64_t i = 0; i < DEPTH; ++i) {
+            ASSERT_UCS_OK(send_short(lap * DEPTH + i, 16, AM_ID, sender.ep));
+        }
+        EXPECT_EQ(UCS_ERR_NO_RESOURCE,
+                  send_short((lap + 1) * DEPTH, 16, AM_ID, sender.ep));
+        EXPECT_EQ(DEPTH, uct_iface_progress(receiver.iface));
+    }
+
+    ASSERT_EQ(2 * DEPTH, m_received.size());
+    for (uint64_t i = 0; i < 2 * DEPTH; ++i) {
+        check_short(i, i);
+    }
 }
 
 /*

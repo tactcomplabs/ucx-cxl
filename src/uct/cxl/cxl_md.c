@@ -11,6 +11,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <inttypes.h>
 #include "cxl_md.h"
@@ -30,8 +32,10 @@ static ucs_config_field_t uct_cxl_md_config_table[] = {
          ucs_offsetof(uct_cxl_md_config_t, local_dev_path),
          UCS_CONFIG_TYPE_STRING},
 
-        {"APERTURE_SIZE", "256M",
-         "Size of the CXL window; must match the device's HDM region size",
+        {"APERTURE_SIZE", "auto",
+         "How much of each memdev to use, at most the size of either device. "
+         "Must be the same on both guests. \"auto\" uses the smaller of the "
+         "sizes the driver reports for the two devices.",
          ucs_offsetof(uct_cxl_md_config_t, aperture_size),
          UCS_CONFIG_TYPE_MEMUNITS},
 
@@ -311,6 +315,70 @@ static ucs_status_t uct_cxl_md_query(uct_md_h tl_md, uct_md_attr_v2_t *attr)
     return UCS_OK;
 }
 
+/* Size of a device: what the driver reports for a character device, or the file
+ * size for a regular file standing in for one */
+static ucs_status_t
+uct_cxl_md_query_device_size(const char *file_name, size_t *size_p)
+{
+    struct stat st;
+    long size;
+    ucs_status_t read_stat;
+
+    if (stat(file_name, &st) != 0) {
+        ucs_debug("cxl: failed to stat %s: %m", file_name);
+        return UCS_ERR_NO_DEVICE;
+    }
+
+    if (S_ISREG(st.st_mode)) {
+        *size_p = st.st_size;
+        return UCS_OK;
+    }
+
+    /* Looked up by device number, since the path may be a link or renamed */
+    read_stat = ucs_read_file_number(&size, 1, "/sys/dev/char/%u:%u/size",
+                                     major(st.st_rdev), minor(st.st_rdev));
+    if (read_stat != UCS_OK || size <= 0) {
+        ucs_debug("cxl: the driver does not report the size of %s, assuming "
+                  "%llu bytes",
+                  file_name, UCT_CXL_DEFAULT_APERTURE_SIZE);
+        *size_p = UCT_CXL_DEFAULT_APERTURE_SIZE;
+        return UCS_OK;
+    }
+
+    *size_p = size;
+    return UCS_OK;
+}
+
+/* The configured aperture size, or what both devices can map if it is "auto":
+ * the local device may be smaller than the peer window */
+static ucs_status_t
+uct_cxl_md_get_aperture_size(const uct_cxl_md_config_t *config, size_t *size_p)
+{
+    size_t accel_size, local_size;
+    ucs_status_t status;
+
+    if (config->aperture_size != UCS_MEMUNITS_AUTO) {
+        *size_p = config->aperture_size;
+        return UCS_OK;
+    }
+
+    status = uct_cxl_md_query_device_size(config->accel_dev_path, &accel_size);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    status = uct_cxl_md_query_device_size(config->local_dev_path, &local_size);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    *size_p = ucs_min(accel_size, local_size);
+    ucs_debug("cxl: using %zu bytes of each memdev (%s: %zu, %s: %zu)", *size_p,
+              config->accel_dev_path, accel_size, config->local_dev_path,
+              local_size);
+    return UCS_OK;
+}
+
 static void uct_cxl_md_unmap_device(void *address, size_t length, int fd)
 {
     munmap(address, length);
@@ -465,7 +533,7 @@ uct_cxl_md_open(uct_component_t *component, const char *md_name,
     uct_cxl_seg_t *range;
     uct_cxl_md_t *md;
     ucs_status_t status;
-    size_t slot_size;
+    size_t aperture_size, slot_size;
 
     /* Unrelated to opening, but UCS_STATIC_ASSERT needs function scope */
     UCS_STATIC_ASSERT(sizeof(uct_cxl_fifo_elem_t) == UCT_CXL_FIFO_ELEM_SIZE);
@@ -491,14 +559,19 @@ uct_cxl_md_open(uct_component_t *component, const char *md_name,
         return UCS_ERR_INVALID_PARAM;
     }
 
+    status = uct_cxl_md_get_aperture_size(config, &aperture_size);
+    if (status != UCS_OK) {
+        return status;
+    }
+
     /* Is the calculated slot size large enough to hold the control + FIFO? */
-    slot_size = ucs_align_down_pow2(config->aperture_size / config->nslots,
+    slot_size = ucs_align_down_pow2(aperture_size / config->nslots,
                                     UCT_CXL_ALIGN);
     if (slot_size < UCT_CXL_RMA_OFFSET + UCT_CXL_ALIGN) {
         ucs_error("cxl: aperture size %zu is too small for %lu slots, each "
                   "with a control block, FIFOs and RMA region (need at least "
                   "%zu bytes per slot)",
-                  config->aperture_size, config->nslots,
+                  aperture_size, config->nslots,
                   (size_t)(UCT_CXL_RMA_OFFSET + UCT_CXL_ALIGN));
         return UCS_ERR_INVALID_PARAM;
     }
@@ -509,21 +582,20 @@ uct_cxl_md_open(uct_component_t *component, const char *md_name,
         return UCS_ERR_NO_MEMORY;
     }
 
-    md->nslots    = config->nslots;
-    md->slot_size = slot_size;
-    md->node_id   = (config->node_id == UCS_ULUNITS_AUTO) ? ucs_machine_guid() :
-                                                            config->node_id;
+    md->aperture_size = aperture_size;
+    md->nslots        = config->nslots;
+    md->slot_size     = slot_size;
+    md->node_id = (config->node_id == UCS_ULUNITS_AUTO) ? ucs_machine_guid() :
+                                                          config->node_id;
 
-    status = uct_cxl_md_map_device(config->accel_dev_path,
-                                   config->aperture_size, &md->aperture_base,
-                                   &md->aperture_fd);
+    status = uct_cxl_md_map_device(config->accel_dev_path, aperture_size,
+                                   &md->aperture_base, &md->aperture_fd);
     if (status != UCS_OK) {
         goto err_free_md;
     }
 
-    status = uct_cxl_md_map_device(config->local_dev_path,
-                                   config->aperture_size, &md->local_base,
-                                   &md->local_fd);
+    status = uct_cxl_md_map_device(config->local_dev_path, aperture_size,
+                                   &md->local_base, &md->local_fd);
     if (status != UCS_OK) {
         goto err_unmap_aperture;
     }
@@ -555,7 +627,6 @@ uct_cxl_md_open(uct_component_t *component, const char *md_name,
 
     md->super.ops       = &uct_cxl_md_ops;
     md->super.component = component;
-    md->aperture_size   = config->aperture_size;
 
     *md_p = &md->super;
     return UCS_OK;
@@ -563,11 +634,9 @@ uct_cxl_md_open(uct_component_t *component, const char *md_name,
 err_destroy_lock:
     ucs_spinlock_destroy(&md->lock);
 err_unmap_local:
-    uct_cxl_md_unmap_device(md->local_base, config->aperture_size,
-                            md->local_fd);
+    uct_cxl_md_unmap_device(md->local_base, aperture_size, md->local_fd);
 err_unmap_aperture:
-    uct_cxl_md_unmap_device(md->aperture_base, config->aperture_size,
-                            md->aperture_fd);
+    uct_cxl_md_unmap_device(md->aperture_base, aperture_size, md->aperture_fd);
 err_free_md:
     ucs_free(md);
     return status;
